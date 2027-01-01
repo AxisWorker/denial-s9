@@ -1,0 +1,90 @@
+#!/usr/bin/python3
+"""Bring up BCM4361B2 Bluetooth on Galaxy S9+ (SM-G9650) via /dev/ttyHS1 + btattach."""
+import fcntl, os, signal, struct, subprocess, sys, time
+
+GPIO_V2_GET_LINE_IOCTL = 0xC250B407
+GPIO_V2_LINE_SET_VALUES_IOCTL = 0xC010B40F
+
+
+def req_out(chip_dev, offset, val, name):
+    cfd = os.open(chip_dev, os.O_RDWR)
+    buf = bytearray(592)
+    struct.pack_into("<I", buf, 0, offset)
+    buf[256 : 256 + len(name)] = name
+    struct.pack_into("<Q", buf, 288, 0x8)
+    struct.pack_into("<I", buf, 560, 1)
+    fcntl.ioctl(cfd, GPIO_V2_GET_LINE_IOCTL, buf, True)
+    lfd = struct.unpack_from("<i", buf, 588)[0]
+    os.close(cfd)
+    set_val(lfd, val)
+    return lfd
+
+
+def set_val(lfd, val):
+    v = bytearray(16)
+    struct.pack_into("<QQ", v, 0, 1 if val else 0, 1)
+    fcntl.ioctl(lfd, GPIO_V2_LINE_SET_VALUES_IOCTL, v, True)
+
+
+def main():
+    bt_en = req_out("/dev/gpiochip0", 2, 0, b"bt_en")
+    bt_wake = req_out("/dev/gpiochip1", 136, 0, b"bt_wake")
+    proc = None
+
+    def shutdown(signum, frame):
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
+        try:
+            set_val(bt_en, 0)
+            set_val(bt_wake, 0)
+        except Exception:
+            pass
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
+    time.sleep(0.3)
+    set_val(bt_en, 1)
+    set_val(bt_wake, 1)
+    time.sleep(0.5)
+
+    proc = subprocess.Popen(
+        ["/usr/bin/btattach", "-B", "/dev/ttyHS1", "-P", "bcm", "-S", "3000000"],
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+    )
+
+    ready = False
+    for _ in range(40):
+        if proc.poll() is not None:
+            sys.exit(proc.returncode or 1)
+        r = subprocess.run(["/usr/bin/btmgmt", "info"], capture_output=True, text=True)
+        if "hci0:" in r.stdout:
+            ready = True
+            break
+        time.sleep(0.5)
+
+    if ready:
+        try:
+            addr = open("/run/ztos-firmware/bt-addr").read().strip()
+        except OSError:
+            addr = ""
+        if addr:
+            subprocess.run(["/usr/bin/btmgmt", "--index", "0", "power", "off"], check=False)
+            subprocess.run(["/usr/bin/btmgmt", "--index", "0", "public-addr", addr], check=False)
+            subprocess.run(["/usr/bin/btmgmt", "--index", "0", "power", "on"], check=False)
+            print("s9p-bluetooth: hci0 ready with EFS address", flush=True)
+        else:
+            subprocess.run(["/usr/bin/btmgmt", "--index", "0", "power", "on"], check=False)
+            print("s9p-bluetooth: hci0 ready", flush=True)
+
+    sys.exit(proc.wait())
+
+
+if __name__ == "__main__":
+    main()
