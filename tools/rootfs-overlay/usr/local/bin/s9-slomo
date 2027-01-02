@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# s9-slomo - Samsung Galaxy S9+ IMX345 High-FPS & 1Gb 3-Layer Stacked DRAM Super Slow-Mo CLI
+# Supports:
+#   960 fps : 1280x720 1Gb DRAM burst (188 frames, 0.196s -> 6.27s @ 30fps = 32x slow-mo) via VC=1 (/dev/video1)
+#   480 fps : 1280x720 1Gb DRAM burst (188 frames, 0.392s -> 6.27s @ 30fps = 16x slow-mo) via VC=1 (/dev/video1)
+#   240 fps : 2016x1134 continuous D-PHY v1.2 (2.184 Gbps/lane, 8x slow-mo @ 30fps) via VC=0 (/dev/video0)
+set -euo pipefail
+
+FPS=960
+MODE="manual"
+FRAMES=""
+PRE_WAIT="0.35"
+GAIN=""
+EXP=""
+ROI=""
+RAW_OUT="/tmp/s9_slomo.raw"
+MP4_OUT=""
+PLAY_FPS=30
+BOOST=3.0
+
+usage() {
+  cat <<USAGE
+s9-slomo - Galaxy S9+ IMX345 High-Speed & 1Gb DRAM Super Slow-Mo Capture
+Usage:
+  s9-slomo [960|480|240] [options]
+Options:
+  --mode manual|auto     Trigger mode for 480/960fps DRAM (default: manual)
+  --frames N             Number of frames to capture (default: 188 for 480/960, 240 for 240fps)
+  --wait SEC             Delay before firing manual trigger (default: 0.35)
+  --gain 0-978           Analogue gain code (default: 900 for 960, 700 for 480, 512 for 240)
+  --exp LINES            Exposure lines (default: 1200 for 960, 2400 for 480, 4000 for 240)
+  --roi "X Y W H"        Motion-detect ROI for --mode auto (within 1280x720)
+  --out FILE.raw         Output RAW10 path (default: /tmp/s9_slomo.raw)
+  --mp4 FILE.mp4         Also demosaic & encode slow-motion H.264 MP4 via ffmpeg
+  --play-fps N           Output MP4 playback FPS (default: 30)
+  --boost FACTOR         Linear digital brightness boost for MP4 (default: 3.0)
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    960|480|240) FPS="$1"; shift ;;
+    --mode) MODE="$2"; shift 2 ;;
+    --frames) FRAMES="$2"; shift 2 ;;
+    --wait) PRE_WAIT="$2"; shift 2 ;;
+    --gain) GAIN="$2"; shift 2 ;;
+    --exp) EXP="$2"; shift 2 ;;
+    --roi) ROI="$2"; shift 2 ;;
+    --out) RAW_OUT="$2"; shift 2 ;;
+    --mp4) MP4_OUT="$2"; shift 2 ;;
+    --play-fps) PLAY_FPS="$2"; shift 2 ;;
+    --boost) BOOST="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown arg: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$FPS" in
+  960) W=1280; H=720;  STRIDE=1600; IS_DRAM=1; : "${FRAMES:=188}"; : "${EXP:=1200}"; : "${GAIN:=900}" ;;
+  480) W=1280; H=720;  STRIDE=1600; IS_DRAM=1; : "${FRAMES:=188}"; : "${EXP:=2400}"; : "${GAIN:=700}" ;;
+  240) W=2016; H=1134; STRIDE=2528; IS_DRAM=0; : "${FRAMES:=240}"; : "${EXP:=4000}"; : "${GAIN:=512}" ;;
+esac
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+WP_ACTIVE=0
+cleanup() {
+  media-ctl -d /dev/media0 -r >/dev/null 2>&1 || true
+  if [[ "$WP_ACTIVE" -eq 1 ]]; then
+    systemctl --user start wireplumber >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+if systemctl --user is-active --quiet wireplumber 2>/dev/null; then
+  WP_ACTIVE=1
+  systemctl --user stop wireplumber
+fi
+
+IMX_DEV=$(media-ctl -d /dev/media0 -e "imx345 22-001a")
+SSM_TRIG="/sys/bus/i2c/devices/22-001a/ssm_trigger"
+SSM_ROI="/sys/bus/i2c/devices/22-001a/ssm_roi"
+SSM_STAT="/sys/bus/i2c/devices/22-001a/ssm_status"
+
+media-ctl -d /dev/media0 -r
+media-ctl -d /dev/media0 -l "'imx345 22-001a':0->'msm_csiphy0':0[1]"
+media-ctl -d /dev/media0 -l "'msm_csiphy0':1->'msm_csid0':0[1]"
+if [[ "$IS_DRAM" -eq 1 ]]; then
+  # Standalone VC=1 -> CSID0 pad 2 -> VFE0 RDI1 (WM1) -> /dev/video1
+  VDEV="/dev/video1"
+  media-ctl -d /dev/media0 -l "'msm_csid0':2->'msm_vfe0_rdi1':0[1]"
+  media-ctl -d /dev/media0 -V "'imx345 22-001a':0[fmt:SGRBG10_1X10/${W}x${H} field:none]"
+  v4l2-ctl -d "$IMX_DEV" --set-subdev-fps pad=0,fps="$FPS" >/dev/null
+  v4l2-ctl -d "$IMX_DEV" -c "exposure=$EXP,analogue_gain=$GAIN" >/dev/null
+  media-ctl -d /dev/media0 -V "'msm_csiphy0':0[fmt:SGRBG10_1X10/${W}x${H} field:none]"
+  media-ctl -d /dev/media0 -V "'msm_csid0':0[fmt:SGRBG10_1X10/${W}x${H} field:none]"
+  media-ctl -d /dev/media0 -V "'msm_csid0':2[fmt:SGRBG10_1X10/${W}x${H} field:none]"
+  media-ctl -d /dev/media0 -V "'msm_vfe0_rdi1':0[fmt:SGRBG10_1X10/${W}x${H} field:none]"
+else
+  VDEV="/dev/video0"
+  media-ctl -d /dev/media0 -l "'msm_csid0':1->'msm_vfe0_rdi0':0[1]"
+  media-ctl -d /dev/media0 -V "'imx345 22-001a':0[fmt:SGRBG10_1X10/${W}x${H} field:none]"
+  v4l2-ctl -d "$IMX_DEV" --set-subdev-fps pad=0,fps="$FPS" >/dev/null
+  v4l2-ctl -d "$IMX_DEV" -c "exposure=$EXP,analogue_gain=$GAIN" >/dev/null
+  media-ctl -d /dev/media0 -V "'msm_csiphy0':0[fmt:SGRBG10_1X10/${W}x${H} field:none]"
+  media-ctl -d /dev/media0 -V "'msm_csid0':0[fmt:SGRBG10_1X10/${W}x${H} field:none]"
+  media-ctl -d /dev/media0 -V "'msm_csid0':1[fmt:SGRBG10_1X10/${W}x${H} field:none]"
+  media-ctl -d /dev/media0 -V "'msm_vfe0_rdi0':0[fmt:SGRBG10_1X10/${W}x${H} field:none]"
+fi
+v4l2-ctl -d "$VDEV" --set-fmt-video=width="$W",height="$H",pixelformat=pgAA >/dev/null
+
+echo "[s9-slomo] IMX345 ${W}x${H} @ ${FPS}fps (dram=${IS_DRAM}, dev=${VDEV}, mode=${MODE}, exp=${EXP}, gain=${GAIN}, frames=${FRAMES})"
+rm -f "$RAW_OUT"
+
+TRIG_PID=""
+if [[ "$IS_DRAM" -eq 1 ]]; then
+  (
+    python3 - "$PRE_WAIT" "$MODE" "$ROI" "$SSM_TRIG" "$SSM_ROI" "$SSM_STAT" <<'PY'
+import sys, time
+wait_s, mode, roi, trig_p, roi_p, stat_p = float(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+time.sleep(wait_s)
+if roi:
+    open(roi_p, "w").write(roi + "\n")
+open(trig_p, "w").write(mode + "\n")
+print("[s9-slomo] TRIGGERED:", mode, "->", open(stat_p).read().strip(), flush=True)
+PY
+  ) &
+  TRIG_PID=$!
+fi
+
+TOUT=8
+[[ "$MODE" == "auto" ]] && TOUT=30
+taskset -c 4-7 timeout "$TOUT" v4l2-ctl -d "$VDEV" --stream-mmap=32 --stream-count="$FRAMES" --stream-to="$RAW_OUT" || true
+[[ -n "$TRIG_PID" ]] && wait "$TRIG_PID" || true
+
+FSIZE=$((STRIDE * H))
+BYTES=$(stat -c%s "$RAW_OUT" 2>/dev/null || echo 0)
+GOT=$((BYTES / FSIZE))
+echo "[s9-slomo] Captured ${GOT}/${FRAMES} frames (${BYTES} bytes, stride=${STRIDE}) -> ${RAW_OUT}"
+
+if [[ -n "$MP4_OUT" && "$GOT" -gt 0 ]]; then
+  echo "[s9-slomo] Encoding ${GOT} frames @ ${PLAY_FPS}fps -> ${MP4_OUT} ..."
+  python3 - "$RAW_OUT" "$W" "$H" "$STRIDE" "$GOT" "$BOOST" "$PLAY_FPS" "$MP4_OUT" <<'PY'
+import sys, subprocess
+raw_p, w, h, stride, n, boost, play_fps, mp4_p = (
+    sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]),
+    int(sys.argv[5]), float(sys.argv[6]), int(sys.argv[7]), sys.argv[8]
+)
+packed_w = w * 10 // 8
+lut = bytes(min(255, int(max(0, v - 16) * boost)) for v in range(256))
+ff = subprocess.Popen([
+    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "rawvideo", "-pix_fmt", "bayer_grbg8", "-s", f"{w}x{h}", "-r", str(play_fps), "-i", "-",
+    "-vf", "eq=gamma=2.1:saturation=1.15",
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", mp4_p
+], stdin=subprocess.PIPE)
+frame_out = bytearray(w * h)
+mv_out = memoryview(frame_out)
+fsize = stride * h
+with open(raw_p, "rb") as f:
+    for _ in range(n):
+        buf = f.read(fsize)
+        if len(buf) < fsize:
+            break
+        if stride == packed_w:
+            mv = memoryview(buf)
+            mv_out[0::4] = mv[0::5]
+            mv_out[1::4] = mv[1::5]
+            mv_out[2::4] = mv[2::5]
+            mv_out[3::4] = mv[3::5]
+        else:
+            for r in range(h):
+                row = memoryview(buf)[r * stride : r * stride + packed_w]
+                dst = mv_out[r * w : (r + 1) * w]
+                dst[0::4] = row[0::5]
+                dst[1::4] = row[1::5]
+                dst[2::4] = row[2::5]
+                dst[3::4] = row[3::5]
+        ff.stdin.write(frame_out.translate(lut))
+ff.stdin.close()
+ff.wait()
+print(f"[s9-slomo] MP4 ready: {mp4_p} (rc={ff.returncode})")
+PY
+fi

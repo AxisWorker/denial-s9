@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APERTURE="/sys/bus/i2c/devices/4-004c/aperture"
+OIS_MODE="/sys/bus/i2c/devices/4-0024/ois_mode"
+OIS_AUTO="/sys/bus/i2c/devices/4-0024/auto_ois"
+OIS_STAT="/sys/bus/i2c/devices/4-0024/ois_status"
+SSM_TRIG="/sys/bus/i2c/devices/22-001a/ssm_trigger"
+SSM_ROI="/sys/bus/i2c/devices/22-001a/ssm_roi"
+SSM_STAT="/sys/bus/i2c/devices/22-001a/ssm_status"
+TORCH="/sys/class/leds/white:torch/brightness"
+
+find_subdev() {
+  local want="$1"
+  for sd in /dev/v4l-subdev*; do
+    local name
+    name=$(cat "/sys/class/video4linux/$(basename "$sd")/name" 2>/dev/null || true)
+    if [[ "$name" == *"$want"* ]]; then
+      echo "$sd"
+      return 0
+    fi
+  done
+  return 1
+}
+
+usage() {
+  cat <<USAGE
+s9cam-ctl - Galaxy S9+ (SM-G9650) Camera Hardware Control
+Usage:
+  s9cam-ctl status                             Show aperture, OIS, SSM, torch, Triple-AF & PipeWire/braun status
+  s9cam-ctl aperture [1.5|2.4]                 Get or switch rear main dual aperture (f/1.5 <-> f/2.4)
+  s9cam-ctl ois [off|center|still|movie|zoom]  Get or set Rumba S6 Dual-OIS mode
+  s9cam-ctl ois auto [0|1|on|off]              Get or toggle automatic OIS on rear camera streaming
+  s9cam-ctl torch [0-15|off|on]                Get or set S2MPB02 rear LED torch
+  s9cam-ctl focus <wide|tele|front> [0-4095]   Get or set AK7375/AK7372 closed-loop AF lens position
+  s9cam-ctl ssm [status|manual|retrigger|auto|ready|roi X Y W H]
+                                               Control IMX345 1Gb DRAM Super Slow-Mo (480/960fps)
+  s9cam-ctl reset                              Cleanly reset /dev/media0 links (braun <-> PipeWire handoff)
+USAGE
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  status)
+    echo "Aperture : $(cat "$APERTURE" 2>/dev/null || echo N/A)"
+    echo "OIS Mode : $(cat "$OIS_MODE" 2>/dev/null || echo N/A) (auto=$(cat "$OIS_AUTO" 2>/dev/null || echo N/A))"
+    echo "OIS Stat : $(cat "$OIS_STAT" 2>/dev/null || echo N/A)"
+    echo "SSM Stat : $(cat "$SSM_STAT" 2>/dev/null || echo N/A)"
+    echo "Torch    : $(cat "$TORCH" 2>/dev/null || echo N/A) / $(cat /sys/class/leds/white:torch/max_brightness 2>/dev/null || echo 15)"
+    for pair in "Wide-AF :ak7375 4-000c" "Tele-AF :ak7375 7-000f" "Front-AF:ak7375 7-000c"; do
+      lbl="${pair%%:*}"; pat="${pair#*:}"
+      sd=$(find_subdev "$pat" || true)
+      if [[ -n "$sd" ]]; then
+        pos=$(v4l2-ctl -d "$sd" -C focus_absolute 2>/dev/null | awk '{print $2}')
+        echo "${lbl} : ${pos:-N/A} ($sd)"
+      fi
+    done
+    echo "--- PipeWire Video Sources ---"
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" wpctl status 2>/dev/null | awk '/^Video/{f=1} /^Settings/{f=0} f' | awk '/Sources:/,/Filters:/' || true
+    echo "--- braun Cameras ---"
+    braunctl cameras 2>/dev/null || echo "(braun inactive)"
+    ;;
+  aperture)
+    [[ $# -ge 2 ]] && echo "$2" > "$APERTURE"
+    cat "$APERTURE"
+    ;;
+  ois)
+    if [[ "${2:-}" == "auto" ]]; then
+      if [[ $# -ge 3 ]]; then
+        case "$3" in
+          1|on|true)  echo 1 > "$OIS_AUTO" ;;
+          0|off|false) echo 0 > "$OIS_AUTO" ;;
+          *) echo "Use 0/1/on/off" >&2; exit 2 ;;
+        esac
+      fi
+      echo "auto_ois: $(cat "$OIS_AUTO")"
+      cat "$OIS_STAT"
+    else
+      [[ $# -ge 2 ]] && echo "$2" > "$OIS_MODE"
+      echo "mode: $(cat "$OIS_MODE")"
+      cat "$OIS_STAT"
+    fi
+    ;;
+  torch)
+    if [[ $# -ge 2 ]]; then
+      v="$2"
+      [[ "$v" == "off" ]] && v=0
+      [[ "$v" == "on" ]] && v=5
+      echo "$v" > "$TORCH"
+    fi
+    echo "torch: $(cat "$TORCH") / $(cat /sys/class/leds/white:torch/max_brightness)"
+    ;;
+  focus)
+    [[ $# -lt 2 ]] && { usage; exit 2; }
+    case "$2" in
+      wide)  sd=$(find_subdev "ak7375 4-000c") ;;
+      tele)  sd=$(find_subdev "ak7375 7-000f") ;;
+      front) sd=$(find_subdev "ak7375 7-000c") ;;
+      *) echo "Unknown lens: $2 (use wide, tele, or front)" >&2; exit 2 ;;
+    esac
+    [[ $# -ge 3 ]] && v4l2-ctl -d "$sd" -c "focus_absolute=$3"
+    v4l2-ctl -d "$sd" -C focus_absolute
+    ;;
+  ssm)
+    sub="${2:-status}"
+    case "$sub" in
+      status) cat "$SSM_STAT" ;;
+      manual|retrigger|auto|ready|off)
+        echo "$sub" > "$SSM_TRIG"
+        cat "$SSM_STAT"
+        ;;
+      roi)
+        if [[ $# -ge 6 ]]; then
+          echo "$3 $4 $5 $6" > "$SSM_ROI"
+        fi
+        echo "roi: $(cat "$SSM_ROI")"
+        ;;
+      *) echo "Unknown ssm subcommand: $sub" >&2; exit 2 ;;
+    esac
+    ;;
+  reset)
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    WP_ACTIVE=0
+    if systemctl --user is-active --quiet wireplumber 2>/dev/null; then
+      WP_ACTIVE=1
+      systemctl --user stop wireplumber
+    fi
+    for sd in /dev/v4l-subdev*; do
+      sname=$(cat "/sys/class/video4linux/$(basename "$sd")/name" 2>/dev/null || true)
+      case "$sname" in imx345*|s5k3m3*|imx320*) v4l2-ctl -d "$sd" -c horizontal_flip=0,vertical_flip=0 2>/dev/null || true ;; esac
+    done
+    media-ctl -d /dev/media0 -r
+    if [[ "$WP_ACTIVE" -eq 1 ]]; then
+      systemctl --user start wireplumber
+    fi
+    echo "media0 links reset OK (wireplumber restored=$WP_ACTIVE)"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2; exit 2
+    ;;
+esac

@@ -1,0 +1,27 @@
+vmType: "vz"
+arch: "aarch64"
+cpus: 8
+memory: "16GiB"
+disk: "40GiB"
+mountType: "virtiofs"
+propagateProxyEnv: false
+containerd:
+  system: false
+  user: false
+images:
+  - location: "https://mirrors.nju.edu.cn/ubuntu-cloud-images/noble/current/noble-server-cloudimg-arm64.img"
+    arch: "aarch64"
+mounts:
+  - location: "/Users/xnu/Downloads/s9"
+    writable: true
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      sed -i 's|http://ports.ubuntu.com/ubuntu-ports|https://mirrors.bfsu.edu.cn/ubuntu-ports|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+      sed -i 's|http://ports.ubuntu.com/ubuntu-ports|https://mirrors.bfsu.edu.cn/ubuntu-ports|g' /etc/apt/sources.list 2>/dev/null || true
+      apt-get update
+      DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        clang lld llvm make bc flex bison libssl-dev libelf-dev \
+        python3 ccache device-tree-compiler u-boot-tools kmod cpio zstd xz-utils git rsync
