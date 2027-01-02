@@ -169,6 +169,10 @@ STRUCT_NEW = """\tbool poc_enabled;
 \tunsigned int saved_sdr_bl;
 \tu8 hbm_level;
 \tu8 alpm_mode;
+\tbool aod_keep_on;
+\tbool in_aod;
+\tbool resumed_from_aod;
+\tu8 aod_alpm_level;
 \tbool hbm_mtp_valid;
 \tu8 hbm_mtp[34];
 \tbool elvss_otp_valid;
@@ -527,7 +531,8 @@ void s6e3ha8_get_dspp_params(u32 *wb_r, u32 *wb_g, u32 *wb_b,
 \t*wb_r = priv->wb_r;
 \t*wb_g = priv->wb_g;
 \t*wb_b = priv->wb_b;
-\t*dc_scale = priv->hdr_active ? 1000 : priv->dc_scale;
+\t*dc_scale = (priv->hdr_active || READ_ONCE(priv->aod_keep_on) || priv->alpm_mode)
+\t\t    ? 1000 : priv->dc_scale;
 \t*seq = priv->dspp_seq;
 }}
 EXPORT_SYMBOL_GPL(s6e3ha8_get_dspp_params);
@@ -540,7 +545,12 @@ u8 s6e3ha8_get_dither_mode(void)
 }}
 EXPORT_SYMBOL_GPL(s6e3ha8_get_dither_mode);
 
-static int s6e3ha8_set_alpm_mode(struct s6e3ha8 *priv, u8 mode)
+/*
+ * Low-level hardware ALPM/HLPM writer — caller must ensure DSI host is powered.
+ * Modes: 0=Normal, 1=2nit ALPM (0x53=0x03), 2=10nit HLPM (0x53=0x02),
+ *        3=30nit HLPM (0x53=0x02), 4=60nit HLPM (0x53=0x02).
+ */
+static int s6e3ha8_write_alpm_locked(struct s6e3ha8 *priv, u8 mode)
 {{
 \tstruct mipi_dsi_multi_context ctx = {{ .dsi = priv->dsi }};
 \tstatic const u8 bb_2nit[]  = {{ 0xbb, 0x07, 0x0c, 0xbb, 0x4f, 0x4f, 0x84 }};
@@ -549,9 +559,6 @@ static int s6e3ha8_set_alpm_mode(struct s6e3ha8 *priv, u8 mode)
 \tstatic const u8 bb_60nit[] = {{ 0xbb, 0x07, 0x0c, 0x0b, 0x10, 0x4f, 0x04 }};
 \tstatic const u8 *const bb_tbl[4] = {{ bb_2nit, bb_10nit, bb_30nit, bb_60nit }};
 
-\tif (!priv->on)
-\t\treturn -EAGAIN;
-
 \ts6e3ha8_test_key_on_lvl2(&ctx);
 \tif (mode == 0) {{
 \t\tmipi_dsi_dcs_write_seq_multi(&ctx, 0x53, 0x00);
@@ -559,8 +566,7 @@ static int s6e3ha8_set_alpm_mode(struct s6e3ha8 *priv, u8 mode)
 \t\tmipi_dsi_dcs_write_seq_multi(&ctx, 0xf7, 0x03);
 \t\ts6e3ha8_test_key_off_lvl2(&ctx);
 \t\tpriv->alpm_mode = 0;
-\t\tif (priv->bl)
-\t\t\ts6e3ha8_send_brightness(priv, backlight_get_brightness(priv->bl));
+\t\tpriv->dspp_seq++;
 \t\treturn ctx.accum_err;
 \t}}
 
@@ -574,10 +580,213 @@ static int s6e3ha8_set_alpm_mode(struct s6e3ha8 *priv, u8 mode)
 \tmipi_dsi_dcs_write_buffer_multi(&ctx, bb_tbl[mode - 1], 7);
 \tmipi_dsi_dcs_write_seq_multi(&ctx, 0xf7, 0x03);
 \ts6e3ha8_test_key_off_lvl2(&ctx);
+\tmipi_dsi_msleep(&ctx, 20); /* allow 0xF7 latch on next Vsync before DSI sleep */
 \tpriv->alpm_mode = mode;
+\tpriv->dspp_seq++;
 
 \treturn ctx.accum_err;
+}}
+
+static int s6e3ha8_set_alpm_mode(struct s6e3ha8 *priv, u8 mode)
+{{
+\tint ret;
+
+\tif (!priv->on)
+\t\treturn -EAGAIN;
+
+\tret = s6e3ha8_write_alpm_locked(priv, mode);
+\tif (!ret && mode == 0 && priv->bl)
+\t\ts6e3ha8_send_brightness(priv, backlight_get_brightness(priv->bl));
+
+\treturn ret;
 }}"""
+
+BL_UPDATE_OLD = """static int s6e3ha8_bl_update_status(struct backlight_device *bl)
+{
+\tstruct s6e3ha8 *priv = bl_get_data(bl);
+
+\t/* off, or not yet initialised: the level goes out at the next power-on */
+\tif (!priv->on || backlight_is_blank(bl))
+\t\treturn 0;
+\treturn s6e3ha8_send_brightness(priv, backlight_get_brightness(bl));
+}"""
+
+BL_UPDATE_NEW = """static int s6e3ha8_bl_update_status(struct backlight_device *bl)
+{
+\tstruct s6e3ha8 *priv = bl_get_data(bl);
+
+\t/* off, not yet initialised, or locked in hardware ALPM/HLPM */
+\tif (!priv->on || backlight_is_blank(bl) || priv->alpm_mode)
+\t\treturn 0;
+\treturn s6e3ha8_send_brightness(priv, backlight_get_brightness(bl));
+}"""
+
+LIFECYCLE_OLD = """static int s6e3ha8_enable(struct drm_panel *panel)
+{
+\tstruct s6e3ha8 *priv = to_s6e3ha8_amb577px01_wqhd(panel);
+\tstruct mipi_dsi_device *dsi = priv->dsi;
+\tstruct mipi_dsi_multi_context ctx = { .dsi = dsi };
+
+\ts6e3ha8_test_key_on_lvl1(&ctx);
+\tmipi_dsi_dcs_set_display_on_multi(&ctx);
+\ts6e3ha8_test_key_off_lvl1(&ctx);
+\tif (ctx.accum_err)
+\t\treturn ctx.accum_err;
+
+\tpriv->on = true;
+\tif (priv->bl && !backlight_is_blank(priv->bl))
+\t\treturn s6e3ha8_send_brightness(priv, backlight_get_brightness(priv->bl));
+\treturn 0;
+}
+
+static int s6e3ha8_disable(struct drm_panel *panel)
+{
+\tstruct s6e3ha8 *priv = to_s6e3ha8_amb577px01_wqhd(panel);
+\tstruct mipi_dsi_device *dsi = priv->dsi;
+\tstruct mipi_dsi_multi_context ctx = { .dsi = dsi };
+
+\tpriv->on = false;
+\ts6e3ha8_test_key_on_lvl1(&ctx);
+\tmipi_dsi_dcs_set_display_off_multi(&ctx);
+\ts6e3ha8_test_key_off_lvl1(&ctx);
+\tmipi_dsi_msleep(&ctx, 20);
+
+\ts6e3ha8_test_key_on_lvl2(&ctx);
+\ts6e3ha8_afc_off(&ctx);
+\ts6e3ha8_test_key_off_lvl2(&ctx);
+
+\tmipi_dsi_msleep(&ctx, 160);
+
+\treturn ctx.accum_err;
+}
+
+static int s6e3ha8_amb577px01_wqhd_prepare(struct drm_panel *panel)
+{
+\tstruct s6e3ha8 *priv = to_s6e3ha8_amb577px01_wqhd(panel);
+\tstruct mipi_dsi_device *dsi = priv->dsi;
+\tstruct mipi_dsi_multi_context ctx = { .dsi = dsi };
+\tstruct drm_dsc_picture_parameter_set pps;
+\tint ret;
+
+\tret = regulator_bulk_enable(ARRAY_SIZE(s6e3ha8_supplies), priv->supplies);"""
+
+LIFECYCLE_NEW = """static int s6e3ha8_enable(struct drm_panel *panel)
+{
+\tstruct s6e3ha8 *priv = to_s6e3ha8_amb577px01_wqhd(panel);
+\tstruct mipi_dsi_device *dsi = priv->dsi;
+\tstruct mipi_dsi_multi_context ctx = { .dsi = dsi };
+
+\tif (priv->resumed_from_aod) {
+\t\tpriv->resumed_from_aod = false;
+\t\tpriv->on = true;
+\t\tif (!READ_ONCE(priv->aod_keep_on) && !priv->alpm_mode &&
+\t\t    priv->bl && !backlight_is_blank(priv->bl))
+\t\t\treturn s6e3ha8_send_brightness(priv, backlight_get_brightness(priv->bl));
+\t\treturn 0;
+\t}
+
+\ts6e3ha8_test_key_on_lvl1(&ctx);
+\tmipi_dsi_dcs_set_display_on_multi(&ctx);
+\ts6e3ha8_test_key_off_lvl1(&ctx);
+\tif (ctx.accum_err)
+\t\treturn ctx.accum_err;
+
+\tpriv->on = true;
+\tif (priv->bl && !backlight_is_blank(priv->bl))
+\t\treturn s6e3ha8_send_brightness(priv, backlight_get_brightness(priv->bl));
+\treturn 0;
+}
+
+static int s6e3ha8_disable(struct drm_panel *panel)
+{
+\tstruct s6e3ha8 *priv = to_s6e3ha8_amb577px01_wqhd(panel);
+\tstruct mipi_dsi_device *dsi = priv->dsi;
+\tstruct mipi_dsi_multi_context ctx = { .dsi = dsi };
+
+\tif (READ_ONCE(priv->aod_keep_on)) {
+\t\tu8 lvl = READ_ONCE(priv->aod_alpm_level);
+\t\tbool entered = (lvl && priv->alpm_mode != lvl);
+
+\t\tif (entered)
+\t\t\ts6e3ha8_write_alpm_locked(priv, lvl);
+\t\tpriv->in_aod = true;
+\t\tpriv->on = false;
+\t\tif (entered)
+\t\t\tdev_info(&dsi->dev, "AOD self-refresh active (alpm_level=%u)\\n", lvl);
+\t\treturn 0;
+\t}
+
+\tif (priv->alpm_mode)
+\t\ts6e3ha8_write_alpm_locked(priv, 0);
+
+\tpriv->in_aod = false;
+\tpriv->on = false;
+\ts6e3ha8_test_key_on_lvl1(&ctx);
+\tmipi_dsi_dcs_set_display_off_multi(&ctx);
+\ts6e3ha8_test_key_off_lvl1(&ctx);
+\tmipi_dsi_msleep(&ctx, 20);
+
+\ts6e3ha8_test_key_on_lvl2(&ctx);
+\ts6e3ha8_afc_off(&ctx);
+\ts6e3ha8_test_key_off_lvl2(&ctx);
+
+\tmipi_dsi_msleep(&ctx, 160);
+
+\treturn ctx.accum_err;
+}
+
+static int s6e3ha8_amb577px01_wqhd_prepare(struct drm_panel *panel)
+{
+\tstruct s6e3ha8 *priv = to_s6e3ha8_amb577px01_wqhd(panel);
+\tstruct mipi_dsi_device *dsi = priv->dsi;
+\tstruct mipi_dsi_multi_context ctx = { .dsi = dsi };
+\tstruct drm_dsc_picture_parameter_set pps;
+\tint ret;
+
+\tif (priv->in_aod) {
+\t\tpriv->in_aod = false;
+\t\tpriv->resumed_from_aod = true;
+\t\tdsi->mode_flags |= MIPI_DSI_MODE_LPM;
+\t\tif (!READ_ONCE(priv->aod_keep_on) && priv->alpm_mode) {
+\t\t\tret = s6e3ha8_write_alpm_locked(priv, 0);
+\t\t\tdev_info(&dsi->dev, "AOD exited to normal mode (ret=%d)\\n", ret);
+\t\t}
+\t\treturn 0;
+\t}
+
+\tpriv->resumed_from_aod = false;
+\tpriv->alpm_mode = 0;
+
+\tret = regulator_bulk_enable(ARRAY_SIZE(s6e3ha8_supplies), priv->supplies);"""
+
+UNPREPARE_OLD = """static int s6e3ha8_amb577px01_wqhd_unprepare(struct drm_panel *panel)
+{
+\tstruct s6e3ha8 *priv = to_s6e3ha8_amb577px01_wqhd(panel);
+
+\treturn regulator_bulk_disable(ARRAY_SIZE(s6e3ha8_supplies), priv->supplies);
+}"""
+
+UNPREPARE_NEW = """static int s6e3ha8_amb577px01_wqhd_unprepare(struct drm_panel *panel)
+{
+\tstruct s6e3ha8 *priv = to_s6e3ha8_amb577px01_wqhd(panel);
+
+\tif (priv->in_aod)
+\t\treturn 0;
+
+\treturn regulator_bulk_disable(ARRAY_SIZE(s6e3ha8_supplies), priv->supplies);
+}"""
+
+REMOVE_OLD = """\ts6e3ha8_poc_exit(priv);
+
+\tret = mipi_dsi_detach(dsi);"""
+
+REMOVE_NEW = """\tif (priv->in_aod) {
+\t\tregulator_bulk_disable(ARRAY_SIZE(s6e3ha8_supplies), priv->supplies);
+\t\tpriv->in_aod = false;
+\t}
+\ts6e3ha8_poc_exit(priv);
+
+\tret = mipi_dsi_detach(dsi);"""
 
 GET_MODES_OLD = """static int s6e3ha8_amb577px01_wqhd_get_modes(struct drm_panel *panel,
 \t\t\t\t\t     struct drm_connector *connector)
@@ -620,6 +829,7 @@ BL_PROPS_NEW = """\t\tconst struct backlight_properties props = {
 \t\tpriv->dc_scale = 1000;
 \t\tpriv->dspp_seq = 1;
 \t\tpriv->dither_mode = 1; /* default: 10->8bit 4x4 spatial Bayer dither */
+\t\tpriv->aod_alpm_level = 2; /* default: 10 nit hardware HLPM (0x53=0x02) */
 \t\tINIT_WORK(&priv->hdr_work, s6e3ha8_hdr_work_fn);
 \t\tg_s6e3ha8_priv = priv;"""
 
@@ -702,13 +912,64 @@ static ssize_t alpm_mode_store(struct device *dev, struct device_attribute *attr
 \tunsigned int mode;
 \tint ret;
 
-\tret = kstrtouint(buf, 0, &mode);
-\tif (ret || mode > 4)
-\t\treturn -EINVAL;
+\tif (count >= 1 && (buf[0] == 'Y' || buf[0] == 'y')) {
+\t\tu8 lvl = READ_ONCE(priv->aod_alpm_level);
+\t\tmode = lvl ? lvl : 2;
+\t} else if (count >= 1 && (buf[0] == 'N' || buf[0] == 'n')) {
+\t\tmode = 0;
+\t} else {
+\t\tret = kstrtouint(buf, 0, &mode);
+\t\tif (ret || mode > 4)
+\t\t\treturn -EINVAL;
+\t}
 \tret = s6e3ha8_set_alpm_mode(priv, (u8)mode);
 \treturn ret ? ret : count;
 }
 static DEVICE_ATTR_RW(alpm_mode);
+
+static ssize_t aod_keep_on_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+\tstruct s6e3ha8 *priv = dev_get_drvdata(dev);
+\treturn sysfs_emit(buf, "%c\\n", READ_ONCE(priv->aod_keep_on) ? 'Y' : 'N');
+}
+
+static ssize_t aod_keep_on_store(struct device *dev, struct device_attribute *attr,
+\t\t\t\t const char *buf, size_t count)
+{
+\tstruct s6e3ha8 *priv = dev_get_drvdata(dev);
+\tbool en;
+\tint ret;
+
+\tret = kstrtobool(buf, &en);
+\tif (ret)
+\t\treturn ret;
+\tWRITE_ONCE(priv->aod_keep_on, en);
+\tif (!en && priv->on && priv->alpm_mode)
+\t\tret = s6e3ha8_set_alpm_mode(priv, 0);
+\treturn ret ? ret : count;
+}
+static DEVICE_ATTR_RW(aod_keep_on);
+
+static ssize_t aod_alpm_level_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+\tstruct s6e3ha8 *priv = dev_get_drvdata(dev);
+\treturn sysfs_emit(buf, "%u\\n", READ_ONCE(priv->aod_alpm_level));
+}
+
+static ssize_t aod_alpm_level_store(struct device *dev, struct device_attribute *attr,
+\t\t\t\t    const char *buf, size_t count)
+{
+\tstruct s6e3ha8 *priv = dev_get_drvdata(dev);
+\tunsigned int lvl;
+\tint ret;
+
+\tret = kstrtouint(buf, 0, &lvl);
+\tif (ret || lvl > 4)
+\t\treturn -EINVAL;
+\tWRITE_ONCE(priv->aod_alpm_level, (u8)lvl);
+\treturn count;
+}
+static DEVICE_ATTR_RW(aod_alpm_level);
 
 static ssize_t dc_dimming_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -806,6 +1067,8 @@ static struct attribute *s6e3ha8_poc_attrs[] = {
 \t&dev_attr_hbm_mode.attr,
 \t&dev_attr_acl_mode.attr,
 \t&dev_attr_alpm_mode.attr,
+\t&dev_attr_aod_keep_on.attr,
+\t&dev_attr_aod_alpm_level.attr,
 \t&dev_attr_dc_dimming.attr,
 \t&dev_attr_white_balance.attr,
 \t&dev_attr_dither_mode.attr,
@@ -829,6 +1092,10 @@ def main():
         ("includes", INCLUDE_OLD, INCLUDE_NEW),
         ("struct s6e3ha8", STRUCT_OLD, STRUCT_NEW),
         ("s6e3ha8_send_brightness", BRIGHTNESS_OLD, BRIGHTNESS_NEW),
+        ("s6e3ha8_bl_update_status", BL_UPDATE_OLD, BL_UPDATE_NEW),
+        ("s6e3ha8_lifecycle", LIFECYCLE_OLD, LIFECYCLE_NEW),
+        ("s6e3ha8_unprepare", UNPREPARE_OLD, UNPREPARE_NEW),
+        ("s6e3ha8_remove", REMOVE_OLD, REMOVE_NEW),
         ("get_modes", GET_MODES_OLD, GET_MODES_NEW),
         ("backlight_properties", BL_PROPS_OLD, BL_PROPS_NEW),
         ("s6e3ha8_poc_attrs", ATTRS_OLD, ATTRS_NEW),

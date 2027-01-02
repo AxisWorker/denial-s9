@@ -2,7 +2,7 @@
 
 - **目标机型**：Samsung Galaxy S9+ 国行/港版（`SM-G9650` / `star2qltechn`，Snapdragon 845 `SDM845` + 6 GB RAM + 6.2" `S6E3HA8` WQHD+ AMOLED）
 - **操作系统与内核**：Arch Linux ARM + Denial Mobile / `linux-sdm845` (`7.1.0-rc1-ztos-sdm845`)
-- **最终发布版镜像**：`DenialBoot-S9-G9650-final-cam8.img`（`SHA-256: 00ba265ed2a253c316ab06e32fc862bdc1dc607d3485154c3e38aeb9ab74d0f1`）
+- **最终发布版镜像**：`DenialBoot-S9-G9650-final-cam9.img`（`SHA-256: 56c51f24ddfa0daadced10a45a482e881ee5354727e6506736762e83b806efab`）
 
 ---
 
@@ -11,7 +11,7 @@
 | 子系统 | 芯片 / 总线 | 实现内容与默认配置 | 实测状态 |
 | :--- | :--- | :--- | :--- |
 | **SoC / 内存 / 调度** | Snapdragon 845 (`Kryo 385`) + 6 GB LPDDR4X | U-Boot 动态继承 ABL 内存 Bank 解锁全量 6 GB RAM；大核 `policy4` 默认开启 **`2.80 GHz` Turbo Boost**（`schedutil`） | 已验证 |
-| **显示面板 & 调光** | Samsung `S6E3HA8` (`1440×2960@60Hz`) + `DPU1` | 虚拟 HDR EDID + HBM 户外高亮（修复 99% 亮度 4-bit Nibble 借位发红 Bug）+ `ACL` + `ALPM` + DSPP 10-bit 硬件 DC 调光 + `PP_DITHER` 10→8 bit 抖动 + `/dev/poc` 屏幕 IC 只读校准回读 | 已验证 |
+| **显示面板 & 调光 & 硬件 AOD** | Samsung `S6E3HA8` (`1440×2960@60Hz`) + `DPU1` | 虚拟 HDR EDID + HBM 户外高亮（修复 99% 亮度 4-bit Nibble 借位发红 Bug）+ `ACL` + **原生硬件 HLPM 息屏常显 AOD**（`aod_keep_on` GRAM 自主刷新 + `aod_alpm_level = 2` 10 nit HLPM + 整分无闪烁刷新 + 即时唤醒，接入 `deniald::ambient_display`）+ DSPP 10-bit 硬件 DC 调光 + `PP_DITHER` 10→8 bit 抖动 + `/dev/poc` 屏幕 IC 只读校准回读 | 已验证 |
 | **OLED 光谱校准** | X-Rite ColorMunki + DenialWM 原生 ICC + `DPU1 GAMMA_LUT` | 1024 项 10-bit 硬件 `vcgt` 闭环校色（`s9plus-colormunki-d65.icc`），解决重度绿衰减品红偏：白点 `ΔE00` **`25.52 → 1.43`**（`6350 K`），50% 灰阶 `ΔE00 = 1.78 / γ = 2.202`；另完成 17 点 2D 空间老化测绘（真实物理色域 `100% sRGB / 98.5% DCI-P3`） | 已固化生效 |
 | **触摸屏** | Samsung `S6SY761` (`i2c-11 @ 0x48`) | 状态机化驱动，支持双击/单击唤醒（`wake_gesture = 5`）、超灵敏/手套模式（`glove_mode`）与 `lpm_mode` | 已验证 |
 | **NFC** | Samsung `S3FWRN5` (`i2c-10 @ 0x27`) | 完整 DTS 与 `s3fwrn5-i2c` 驱动，暴露 `/sys/class/nfc/nfc0` | 已验证 |
@@ -48,16 +48,17 @@
 ### 目录结构（`denial-s9/tools/`）
 - `tools/kernel-patches/`：按顺序执行的 8 份内核源码补丁脚本 + 构建脚本：
   1. `01-patch-s6e3ha8-poc.py` — `S6E3HA8` 面板 `/dev/poc` 校准回读与安全只读保护
-  2. `02-patch-s6e3ha8-hbm-elvss.py` — 虚拟 HDR EDID、HBM、99% 防红修复、DSPP 10-bit DC 调光、白平衡
+  2. `02-patch-s6e3ha8-hbm-elvss.py` — 虚拟 HDR EDID、HBM、99% 防红修复、硬件 HLPM AOD (`aod_keep_on` / `aod_alpm_level` GRAM 自主刷新)、DSPP 10-bit DC 调光、白平衡
   3. `03-patch-msm-hdr-pq-bridge.py` — `DPU1` HDR 元数据桥接与硬件 10→8 bit `PP_DITHER`
   4. `04-patch-s6sy761-stateful.py` — `S6SY761` 触控状态机、唤醒手势与手套模式
   5. `05-patch-s2mpb02-torch.py` — `S2MPB02` 闪光灯 + `S2MPB03` 7 路相机 PMIC + `PCAL6524` 扩展 IO
   6. `06-patch-p9320-wireless.py` — `IDT P9320` 无线充电驱动与 DTS
   7. `07-patch-s9p-cameras.py` — `IMX320` 前摄（4 档至 120fps）+ `S5K3M3` 2× 长焦（7 档至 118fps）+ DTS（`rotation = 90 / 270`）
   8. `08-patch-s9p-rear-dualcam.py` — `IMX345`（含 `240fps` 与 `480/960fps` DRAM SSM）+ `Rumba S6 Auto-OIS` + `AK7372` 双光圈 + 三摄 `AK7375` AF + `camss-csiphy.c` & `camss-vfe-17x.c` 修复（`rotation = 270`）
-  - `build_cam8.sh` / `s9-builder.yaml` / `s9p_base.config`：容器化全量编译脚本与内核配置基准
+  - `build_cam9.sh` / `build_cam8.sh` / `s9-builder.yaml` / `s9p_base.config`：容器化全量编译脚本与内核配置基准
 - `tools/rootfs-overlay/`：S9+ 用户态工具与配置文件全量备份（直接覆盖到 `/` 即可复原）：
   - `usr/local/bin/s9cam-ctl`、`usr/local/bin/s9-slomo`
+  - `usr/lib/modules/7.1.0-rc1-ztos-sdm845/denial/ambient-display.json`（由 `systemd-tmpfiles` 每次启动同步到 `/etc/denial/ambient-display.json`）
   - `etc/udev/rules.d/90-s9p-perms.rules`、`90-s9plus-camera-hw.rules`
   - `etc/braun/{imx345,s5k3m3}.toml`、`usr/share/braun/sensors/{imx345,s5k3m3,imx320}.toml`
   - `usr/share/libcamera/ipa/simple/{imx345,s5k3m3,imx320}.yaml`
@@ -65,9 +66,9 @@
 - `tools/oled-calibration/`：ColorMunki 实测 ICC 配置文件 `s9plus-colormunki-d65.icc`、裸 DRM 光谱测绘与 2D 空间烧屏定位工具及两份计量报告。
 
 ### 刷入与模块部署注意事项
-1. 刷入新版 `Image.gz` 时必须同步部署配套签名的 `modules-cam8.tar.gz`：
+1. 刷入新版 `Image.gz` 时必须同步部署配套签名的 `modules-cam9.tar.gz`：
    ```bash
-   sudo tar -xzf modules-cam8.tar.gz -C /usr/lib/modules
+   sudo tar -xzf modules-cam9.tar.gz -C /usr/lib/modules
    sudo chown -R root:root /usr/lib/modules/7.1.0-rc1-ztos-sdm845
    sudo depmod -a 7.1.0-rc1-ztos-sdm845
    ```
@@ -94,6 +95,6 @@ s9cam-ctl reset                            # 清理 media0 / 重置翻转位并�
 ```
 
 ### 2. 显示面板 & 触控 Sysfs（`video` / `input` 组免 sudo）
-- **OLED 面板** (`/sys/class/lcd/panel/`)：`hbm_mode` (0/1)、`acl_mode` (0/1)、`dc_dimming` (0=240Hz PWM 推荐 / 1=硬件 DC)、`dither_mode` (默认 1)、`white_balance` (默认 `1000 1000 1000`，由 DenialWM ICC `vcgt` 统一校色)、`poc_onoff` (0/1) 及 `/dev/poc` 只读回读。
+- **OLED 面板** (`/sys/class/lcd/panel/`)：`aod_keep_on` (`Y`/`N`，由 `deniald` 自动切换硬件 GRAM 自主刷新 AOD)、`aod_alpm_level` (`0`=AOR自刷 / `1`=2nit ALPM / `2`=10nit HLPM 默认 / `3`=30nit HLPM / `4`=60nit HLPM)、`alpm_mode`、`hbm_mode` (0/1)、`acl_mode` (0/1)、`dc_dimming` (0=240Hz PWM 推荐 / 1=硬件 DC)、`dither_mode` (默认 1)、`white_balance` (默认 `1000 1000 1000`，由 DenialWM ICC `vcgt` 统一校色)、`poc_onoff` (0/1) 及 `/dev/poc` 只读回读。
 - **触摸屏** (`/sys/bus/i2c/devices/11-0048/`)：`wake_gesture` (默认 `5` 双击/单击唤醒)、`glove_mode` (0/1 超灵敏手套模式)、`lpm_mode`。
 - **无线充电** (`/sys/class/power_supply/wireless/`)：`online`、`status`、`voltage_now`、`current_now`、`temp`。

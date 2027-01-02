@@ -1,0 +1,6 @@
+{
+  "output": "DSI-1",
+  "switch": "/sys/class/lcd/panel/aod_keep_on",
+  "brightness": 40,
+  "settle_ms": 150
+}
