@@ -1,0 +1,6 @@
+KERNEL=="poc", GROUP="video", MODE="0660"
+SUBSYSTEM=="lcd", KERNEL=="panel", RUN+="/bin/sh -c 'chgrp video /sys/class/lcd/panel/hbm_mode /sys/class/lcd/panel/acl_mode /sys/class/lcd/panel/alpm_mode /sys/class/lcd/panel/dc_dimming /sys/class/lcd/panel/poc_onoff && chmod 0664 /sys/class/lcd/panel/hbm_mode /sys/class/lcd/panel/acl_mode /sys/class/lcd/panel/alpm_mode /sys/class/lcd/panel/dc_dimming /sys/class/lcd/panel/poc_onoff'"
+SUBSYSTEM=="leds", KERNEL=="white:torch", RUN+="/bin/sh -c 'chgrp video /sys/class/leds/white:torch/brightness && chmod 0664 /sys/class/leds/white:torch/brightness'"
+SUBSYSTEM=="i2c", KERNEL=="11-0048", RUN+="/bin/sh -c 'chgrp input /sys/bus/i2c/devices/11-0048/glove_mode /sys/bus/i2c/devices/11-0048/wake_gesture /sys/bus/i2c/devices/11-0048/lpm_mode && chmod 0664 /sys/bus/i2c/devices/11-0048/glove_mode /sys/bus/i2c/devices/11-0048/wake_gesture /sys/bus/i2c/devices/11-0048/lpm_mode'"
+ACTION=="add|change", SUBSYSTEM=="lcd", KERNEL=="panel", RUN+="/bin/sh -c 'chgrp video /sys/class/lcd/panel/white_balance && chmod 664 /sys/class/lcd/panel/white_balance'"
+ACTION=="add|change", SUBSYSTEM=="lcd", KERNEL=="panel", RUN+="/bin/sh -c 'chgrp video /sys/class/lcd/panel/dither_mode && chmod 664 /sys/class/lcd/panel/dither_mode'"

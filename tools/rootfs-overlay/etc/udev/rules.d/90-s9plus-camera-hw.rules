@@ -1,0 +1,5 @@
+# Samsung Galaxy S9+ (SM-G9650) camera peripheral permissions for video group
+ACTION=="add|change", SUBSYSTEM=="i2c", KERNEL=="4-004c", RUN+="/bin/chgrp video /sys%p/aperture", RUN+="/bin/chmod 0664 /sys%p/aperture"
+ACTION=="add|change", SUBSYSTEM=="i2c", KERNEL=="4-0024", RUN+="/bin/chgrp video /sys%p/ois_mode /sys%p/auto_ois", RUN+="/bin/chmod 0664 /sys%p/ois_mode /sys%p/auto_ois"
+ACTION=="add|change", SUBSYSTEM=="i2c", KERNEL=="22-001a", RUN+="/bin/chgrp video /sys%p/ssm_trigger /sys%p/ssm_roi", RUN+="/bin/chmod 0664 /sys%p/ssm_trigger /sys%p/ssm_roi"
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="white:torch", RUN+="/bin/chgrp video /sys%p/brightness", RUN+="/bin/chmod 0664 /sys%p/brightness"

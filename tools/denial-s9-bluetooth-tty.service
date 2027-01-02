@@ -1,0 +1,14 @@
+[Unit]
+Description=Galaxy S9+ Bluetooth controller via /dev/ttyHS1 btattach
+After=bluetooth.service
+Wants=bluetooth.service
+ConditionPathExists=/dev/ttyHS1
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/s9p-bluetooth-tty
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

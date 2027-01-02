@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: CC0-1.0
+# Samsung Galaxy S9+ (SM-G9650 / SDM845) libcamera simple GPU-SoftISP tuning for imx320
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+  - Awb:
+  - Adjust:
+  - Agc:
+...

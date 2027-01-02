@@ -1,0 +1,9 @@
+# Sony IMX345 12MP 3-Layer Stacked DRAM Rear Main (Samsung Galaxy S9+ SM-G9650)
+# Gain is 1024 / (1024 - code); measured black level = 64.
+# Hardware column-ADC ramp collapses above code 944 (~12.8x), causing Gr/Gb & R/B
+# black-level divergence (2x2 grid & corner color cast). Cap analog gain at 12x
+# (code <= 938) so braun uses clean 32-bit digital gain beyond 12x.
+black = 64
+white = 1000
+analogue_gain = { m0 = 0, c0 = 1024, m1 = -1, c1 = 1024 }
+max_gain = 12
